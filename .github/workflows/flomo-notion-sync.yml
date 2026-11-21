@@ -1,0 +1,137 @@
+name: flomo 速记 → Notion
+
+# ★★★★ 定时自动同步 flomo 到 Notion「Flomo知识库」★★★★ ★
+#  ★ 为什么需要这个：flomo 官方没有「主动推送」服务 → 必须有个拉取器在跑 ★
+#  ★ 这里放在 GitHub Actions 云端 → ★ 电脑关机也能同步 ★
+#
+#  ★ ★★★ ★★ 频率设计（★ 2026-11-10 实测后调整 ★）★★ ★★★ ★
+#  ★ 原来的问题：★ cron 每天两次（★ 08:30 / 20:30 ★）★★
+#  ★   ★★ 实测 cron 延迟：★ 计划 01:36 → 实际可能晚几小时 ★★
+#  ★   ★★ 实测单次耗时：★ ~75 秒（★ 因为游标没提交回仓 ★★ 每次都全量拉 50 条 ★★）★★
+#  ★
+#  ★ 现在的方案：★★
+#  ★   ① 【自续链】★ 每 10 分钟一轮 ★★ ★ ← 主力 ★★
+#  ★      ★★ 理由：★ cron 的调度延迟【不可控】★★ ★ 而自续链【精确到分钟】★★
+#  ★      ★★ 每轮跑完 sleep 60 秒 → 触发下一轮 ★★ ★ 链条式推进 ★★
+#  ★      ★★ 自续链断了 → ② cron 兜底会把它接上 ★★
+#  ★   ② 【cron 兜底】★ 每 30 分钟 ★★ ★ ← 链条断了它会重新续上 ★★
+#  ★
+#  ★ ★★ 为什么能承受这么高频：★★
+#  ★   ★ 三个仓库都是【公开仓库】★ → ★ GitHub Actions 配额【无限】★★
+#  ★   ★ 游标已改成【存 Notion】★★ → ★ 每轮只拉【增量】★★ → ★ 单轮很快 ★★
+#  ★   ★ 速记本来就要「随手记、随时能查到」★★ → ★ 10 分钟延迟完全可接受 ★★
+
+on:
+  schedule:
+    # ★ ★★ cron 兜底（★ 每 30 分钟 ★）★★ ★ ← 用来【重新接上】断掉的链条 ★★
+    - cron: "*/30 * * * *"
+  # 也能在网页上手动点一下跑
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  sync:
+    # ★ ★★★★ 【★ 2026-11-10 加：★ 并发锁 ★】★★★ ★
+    # ★ ★★ 为什么必须有（★ 实测踩到 ★）：★★
+    # ★ ★★   · 自续链（★ 每分钟 ★）+ cron 兜底（★ */30 ★）+ 手动触发 ★ 会【同时跑】★★
+    # ★ ★★   · 它们【共用同一份 Notion 基线】★★ → ★ 后写的【覆盖先写的】★★
+    # ★ ★★   · 实测症状：★ 基线读回 21 条 → 写回只剩 18 条（★ 丢了 3 条 ★）★★
+    # ★ ★★   · 还报 HTTP 409 Conflict（★ 两个进程同时写同一个 Notion 页面 ★）★★
+    # ★ ★★ ⇒ ★ 必须加并发锁（★ 与 To Do 同步一致 ★）★★
+    concurrency:
+      group: flomo-sync
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v5
+
+      - name: 设定 Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+
+      - name: 同步 flomo → Notion
+        env:
+          # ★★★ 优先用 flomo 官方 MCP 的个人 Token（★ 官方长期方案 · 不怕改版）★★★
+          FLOMO_MCP_TOKEN: ${{ secrets.FLOMO_MCP_TOKEN }}
+          # 备用：官方 API Key
+          FLOMO_API_KEY: ${{ secrets.FLOMO_API_KEY }}
+          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+          # ★★★★ 【★ 2026-11-11 新增：★ flomo 内部接口凭证（★ 用来删 flomo 笔记 ★）★★★★ ★
+          # ★ ★★ 为什么要这个（★ 实测突破 ★）：★★
+          # ★   · Notion 删了 → flomo 也要删 ★ → ★ 但 MCP 的 11 个工具里【没有删除】★★
+          # ★   · ★ 内部接口 DELETE /memo/{slug} 需要 access_token ★★
+          # ★   · ★★ 实测：★ access_token 是【长效】的（★ 无 exp 字段 ★）★★
+          # ★   · ★★ → ★ 存进 secret → ★ 云端就能自动删 ★★（★ 不用本机 ★）★★
+          # ★ ★★ 安全说明：★ 这是账号登录态 ★ ★ ★ 等同于密码 ★ ★
+          # ★ ★★   · 存在 GitHub Actions 的加密 secret 里（★ 不进代码、不进日志 ★）★★
+          # ★ ★★   · ★ 失效时：★ flomo 重新登录后需重新设置 ★★
+          FLOMO_ACCESS_TOKEN: ${{ secrets.FLOMO_ACCESS_TOKEN }}
+          # ★★★ 【★ 2026-11-10 改：★ 开启回写（★ 用户要求 ★）★★★ ★
+          # ★ 用户诉求：★「我在 Notion 改的没有同步到 flomo」★★
+          # ★
+          # ★ 现在默认【开启】回写：★★
+          # ★   ★ 只回写【你在 Notion 改过 + flomo 侧没改】的条目 ★★
+          # ★   ★ flomo 一改 → ★ 三方合并判「flomo 赢」→ ★ 不会再写 ★★
+          # ★
+          # ★ 三档开关（★ 想收紧随时改 ★）：★★
+          # ★   FLOMO_NO_PUSH=1       → ★ 完全关闭 ★
+          # ★   FLOMO_PUSH_SCOPE=one  → ★ 只回写你指定的那条 ★
+          # ★   不设（★ 默认 ★）        → ★ 回写所有你改过的 ★
+          # ★
+          # ★ ⚠ 已知副作用：★ 被回写的笔记在 flomo 里会标记为 from=ai ★
+          # ★   → 你之后在 flomo 编辑它会弹「保存需要留副本」★★
+          # ★   → 想要「完全不写」就把 FLOMO_NO_PUSH 设成 1 ★
+        run: node flomo-sync.js
+
+      - name: 等待 60 秒（★ 让出这一分钟 ★）
+        # ★ ★★ 【★ 2026-11-10 ★】★★
+        # ★ ★★ 【★ 不再用 if: success() ★】★★
+        # ★ ★★ 原因：★ 一旦某轮报错 → ★ 这两步被跳过 → ★ 【链条彻底断掉】★★
+        # ★ ★★ ★ ★ → ★ 只剩 cron 兜底（★ 每 30 分钟 ★）→ ★ 同步停摆半小时 ★★★★ ★
+        # ★ ★★ ⇒ ★ 只要【没被取消】★ → ★ 无论成败都续上 ★★
+        if: always()
+        run: sleep 60
+
+      - name: 触发下一次（★ 自续链 ★）
+        # ★ ★★ 【★ 2026-11-10 ★】★★
+        # ★ ★★ 【★ 不再用 if: success() ★】★★ ★ ← 失败也要续 ★★
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          echo "→ 触发下一次同步…"
+          CODE=$(curl -s -o /tmp/disp.out -w "%{http_code}" -X POST \
+            -H "Authorization: token $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/json" \
+            -d '{"ref":"main"}' \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/flomo-notion-sync.yml/dispatches")
+          echo "→ GitHub 响应: HTTP $CODE"
+          if [ "$CODE" = "204" ] || [ "$CODE" = "200" ]; then
+            echo "✔ 链条已续上（★ 约 1 分钟后自动再跑 ★）"
+          else
+            echo "⚠ 触发失败 HTTP $CODE："
+            cat /tmp/disp.out || true
+            echo ""
+            echo "★ 不影响本次同步结果 ★，★ 30 分钟后的 cron 会兜底 ★"
+          fi
+
+      - name: 失败时开 issue
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const title = 'flomo → Notion 同步失败'
+            const body = `自动同步失败，请检查：
+            - secret FLOMO_API_KEY 是否有效
+            - secret NOTION_TOKEN 对应的 integration 是否已分享「Flomo知识库」
+            - 手动运行：node flomo-sync.js --干跑
+            时间：${new Date().toISOString()}`
+            const { owner, repo } = context.repo
+            await github.rest.issues.create({ owner, repo, title, body })
